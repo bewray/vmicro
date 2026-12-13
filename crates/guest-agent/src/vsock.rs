@@ -114,7 +114,7 @@ pub fn connect_host(port: u32) -> io::Result<UnixStream> {
 }
 
 /// Dial `cid:port`, retrying every [`RETRY_INTERVAL`] for up to
-/// [`CONNECT_BUDGET`] (each attempt capped at [`ATTEMPT_TIMEOUT`]). On
+/// [`CONNECT_BUDGET`] (each attempt capped at `ATTEMPT_TIMEOUT`). On
 /// exhaustion the first attempt's failure is logged here and the last
 /// attempt's error is returned wrapped with the dial coordinates; the
 /// caller decides the fallback (the binary serves the console instead of
@@ -162,7 +162,6 @@ fn connect_once(cid: u32, port: u32) -> io::Result<UnixStream> {
     /// outlive the overall budget (AF_VSOCK normally refuses instantly).
     const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 
-    use std::mem;
     use std::os::unix::io::FromRawFd;
     use std::ptr;
 
@@ -190,7 +189,7 @@ fn connect_once(cid: u32, port: u32) -> io::Result<UnixStream> {
         libc::connect(
             fd,
             ptr::addr_of!(addr).cast::<libc::sockaddr>(),
-            mem::size_of_val(&addr) as libc::socklen_t,
+            size_of_val(&addr) as libc::socklen_t,
         )
     };
     if rc != 0 {
@@ -220,7 +219,7 @@ fn connect_once(cid: u32, port: u32) -> io::Result<UnixStream> {
         ));
     }
     let mut so_error: libc::c_int = 0;
-    let mut length = mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let mut length = size_of::<libc::c_int>() as libc::socklen_t;
     if unsafe {
         libc::getsockopt(
             fd,
@@ -350,7 +349,7 @@ mod tests {
     fn linux_layout_matches_libc_sockaddr_vm() {
         assert_eq!(AF_VSOCK as libc::c_int, libc::AF_VSOCK);
         assert_eq!(VMADDR_CID_HOST as libc::c_uint, libc::VMADDR_CID_HOST);
-        assert_eq!(std::mem::size_of::<libc::sockaddr_vm>(), 16);
+        assert_eq!(size_of::<libc::sockaddr_vm>(), 16);
         let ours = sockaddr_vm(1, 2);
         let theirs = libc::sockaddr_vm {
             svm_family: ours.svm_family as libc::sa_family_t,

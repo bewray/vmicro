@@ -767,26 +767,26 @@ enum HostStream {
     Firecracker(firecracker::VsockStream),
 }
 #[cfg(target_os = "linux")]
-impl std::io::Read for HostStream {
+impl Read for HostStream {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            Self::Unix(s) => std::io::Read::read(s, b),
-            Self::Firecracker(s) => std::io::Read::read(s, b),
+            Self::Unix(s) => s.read(b),
+            Self::Firecracker(s) => s.read(b),
         }
     }
 }
 #[cfg(target_os = "linux")]
-impl std::io::Write for HostStream {
+impl Write for HostStream {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         match self {
-            Self::Unix(s) => std::io::Write::write(s, b),
-            Self::Firecracker(s) => std::io::Write::write(s, b),
+            Self::Unix(s) => s.write(b),
+            Self::Firecracker(s) => s.write(b),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            Self::Unix(s) => std::io::Write::flush(s),
-            Self::Firecracker(s) => std::io::Write::flush(s),
+            Self::Unix(s) => s.flush(),
+            Self::Firecracker(s) => s.flush(),
         }
     }
 }

@@ -35,7 +35,6 @@ pub fn parse(value: &str) -> Result<Forward, String> {
 
 #[cfg(target_os = "linux")]
 fn listener(port: u16) -> io::Result<UnixStream> {
-    use std::mem;
     let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
@@ -51,7 +50,7 @@ fn listener(port: u16) -> io::Result<UnixStream> {
         libc::bind(
             fd,
             (&addr as *const libc::sockaddr_vm).cast(),
-            mem::size_of_val(&addr) as _,
+            size_of_val(&addr) as _,
         )
     };
     if rc == 0 && unsafe { libc::listen(fd, 8) } == 0 {

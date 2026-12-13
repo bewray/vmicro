@@ -51,7 +51,7 @@ pub fn sockaddr_hv(vmid: [u8; 16], service: [u8; 16]) -> SockAddrHv {
 #[cfg(target_os = "linux")]
 /// Connect to the target Hyper-V socket, retrying within [`CONNECT_BUDGET`].
 pub fn connect(vmid: [u8; 16], service: [u8; 16]) -> io::Result<UnixStream> {
-    use std::{mem, os::fd::FromRawFd};
+    use std::os::fd::FromRawFd;
     let deadline = Instant::now() + CONNECT_BUDGET;
     let mut last;
     loop {
@@ -64,7 +64,7 @@ pub fn connect(vmid: [u8; 16], service: [u8; 16]) -> io::Result<UnixStream> {
             libc::connect(
                 fd,
                 (&addr as *const SockAddrHv).cast(),
-                mem::size_of_val(&addr) as libc::socklen_t,
+                size_of_val(&addr) as libc::socklen_t,
             )
         };
         if rc == 0 {
