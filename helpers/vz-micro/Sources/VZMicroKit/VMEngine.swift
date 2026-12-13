@@ -416,10 +416,12 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
         guard let machine = vm else { return }
         let state = machine.state
         switch state {
+        case .starting: Self.log("vm state: starting")
         case .restoring: Self.log("vm state: restoring")
         case .running: Self.log("vm state: running")
         case .paused: Self.log("vm state: paused")
         case .error: Self.log("vm state: error")
+        case .stopping: Self.log("vm state: stopping")
         case .stopped: Self.log("vm state: stopped")
         @unknown default: Self.log("vm state: unknown")
         }
