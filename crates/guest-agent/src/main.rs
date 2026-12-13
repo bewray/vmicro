@@ -1,0 +1,324 @@
+//! vmagent — the in-VM guest agent binary. Kernel cmdline `init=/vmagent`
+//! execs this with the VM serial console as stdin/stdout (no init script,
+//! no shell, no python in the image); the default stdio mode serves the
+//! vmcrate serial control protocol v2 (v1-compatible) frames back-to-back.
+//! `--listen <path>` serves the same loop per AF_UNIX connection, and on
+//! linux `--vsock [port]` serves it over an AF_VSOCK connection dialed to
+//! the host (CID 2; default port 1024, the VZ helper bridge) — replacing
+//! console stdio serving while active, with the console kept as
+//! diagnostics-out via stderr. As PID 1 the agent installs its hardening
+//! (signals, zombie reaper, mounts); argv parsing never fails open: any
+//! unrecognized argument is a usage error.
+
+use guest_agent::{Agent, DEFAULT_WORKSPACE, forward, hypervsock, pid1, serve_stream, vsock};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const USAGE: &str = "vmagent — vmcrate serial control protocol v2 guest agent (PID 1)
+
+Usage:
+  vmagent                       serve framed requests on stdin/stdout (console mode)
+  vmagent --stdio               same as the default mode, stated explicitly
+  vmagent --vsock [port]        serve the same loop over AF_VSOCK to the host (CID 2;
+                                default port 1024, the VZ helper bridge). Replaces
+                                console stdio serving; if the host listener is not
+                                reachable within the retry budget (250ms interval,
+                                ~30s), the console mode takes over — the agent never
+                                exits on a dial failure (it is PID 1)
+  vmagent --hypervsock --hypervsock-vmid <32-hex> --hypervsock-service <uuid>
+                                serve the same loop over Linux hv_sock to the configured
+                                parent partition VMID and service GUID
+  vmagent --listen <path>       serve the same loop per AF_UNIX connection
+  vmagent --forward <port>:<socket> repeatable vsock to guest Unix socket bridge
+  vmagent --workspace <dir>     override the workspace root (default /workspace;
+                                intended for host-side development and tests)
+  vmagent -h | --help           print this help
+
+stderr carries diagnostics only; the protocol never touches it.";
+
+/// The selected transport. The default (no flag) is console stdio;
+/// `--vsock` replaces console serving while it is active (see
+/// [`vsock_mode`]); `--listen` serves per AF_UNIX connection. Repeating a
+/// transport flag keeps the last one (as `--listen` always did); combining
+/// `--stdio` with either transport flag is a usage error.
+enum Transport {
+    Vsock(u32),
+    HyperVsock([u8; 16], [u8; 16]),
+    Listen(PathBuf),
+}
+
+fn main() -> ExitCode {
+    let mut transport: Option<Transport> = None;
+    let mut workspace: Option<PathBuf> = None;
+    let mut stdio = false;
+    let mut hyper_vmid: Option<[u8; 16]> = None;
+    let mut hyper_service: Option<[u8; 16]> = None;
+    let mut hyper_mode = false;
+    let mut forwards = Vec::new();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        let name = arg.to_string_lossy().into_owned();
+        match name.as_str() {
+            "--listen" => match args.next() {
+                Some(value) => transport = Some(Transport::Listen(PathBuf::from(value))),
+                None => {
+                    eprintln!("vmagent: --listen requires a path\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--forward" => match args.next() {
+                Some(value) => match forward::parse(&value.to_string_lossy()) {
+                    Ok(item)
+                        if !forwards
+                            .iter()
+                            .any(|f: &forward::Forward| f.port == item.port)
+                            && forwards.len() < 8 =>
+                    {
+                        forwards.push(item)
+                    }
+                    Ok(_) => {
+                        eprintln!(
+                            "vmagent: duplicate forward port or more than 8 forwards\n{USAGE}"
+                        );
+                        return ExitCode::from(2);
+                    }
+                    Err(message) => {
+                        eprintln!("vmagent: --forward {message}\n{USAGE}");
+                        return ExitCode::from(2);
+                    }
+                },
+                None => {
+                    eprintln!("vmagent: --forward requires <port>:<socket>\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--hypervsock-vmid" | "--hypervsock-service" => {
+                let option = name.clone();
+                let Some(value) = args.next() else {
+                    eprintln!("vmagent: {option} requires a 16-byte hex identifier\n{USAGE}");
+                    return ExitCode::from(2);
+                };
+                match hypervsock::parse_hex_id(&value.to_string_lossy()) {
+                    Ok(id) if option == "--hypervsock-vmid" => hyper_vmid = Some(id),
+                    Ok(id) => hyper_service = Some(id),
+                    Err(message) => {
+                        eprintln!("vmagent: {option}: {message}\n{USAGE}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--hypervsock" => {
+                if !cfg!(target_os = "linux") {
+                    eprintln!("vmagent: --hypervsock requires Linux hv_sock\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+                hyper_mode = true;
+            }
+            "--vsock" => {
+                if !vsock::SUPPORTED {
+                    eprintln!("vmagent: --vsock requires a linux guest (AF_VSOCK)\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+                // Optional port: a following non-flag argument is the
+                // port; a flag (or end of argv) selects the default
+                // bridge port.
+                let port = match args.next() {
+                    Some(value) if !value.to_string_lossy().starts_with('-') => {
+                        match vsock::parse_port(&value.to_string_lossy()) {
+                            Ok(port) => port,
+                            Err(message) => {
+                                eprintln!("vmagent: --vsock {message}\n{USAGE}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    _ => vsock::DEFAULT_PORT,
+                };
+                transport = Some(Transport::Vsock(port));
+            }
+            "--workspace" => match args.next() {
+                Some(value) => workspace = Some(PathBuf::from(value)),
+                None => {
+                    eprintln!("vmagent: --workspace requires a directory\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--stdio" => stdio = true,
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("vmagent: unrecognized argument {other:?}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    if hyper_mode {
+        match (hyper_vmid, hyper_service) {
+            (Some(vmid), Some(service)) => transport = Some(Transport::HyperVsock(vmid, service)),
+            _ => {
+                eprintln!(
+                    "vmagent: --hypervsock requires --hypervsock-vmid and --hypervsock-service\n{USAGE}"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+    if stdio && transport.is_some() {
+        eprintln!("vmagent: --stdio cannot be combined with a transport mode\n{USAGE}");
+        return ExitCode::from(2);
+    }
+
+    // PID-1 hardening only applies when the kernel exec'd us as init; on a
+    // normal host this is a no-op (see guest_agent::pid1).
+    if std::process::id() == 1 {
+        pid1::install();
+    }
+
+    let agent = Agent::new(workspace.unwrap_or_else(|| PathBuf::from(DEFAULT_WORKSPACE)));
+    match transport {
+        Some(Transport::Listen(path)) => listen_mode(&agent, &path),
+        Some(Transport::Vsock(port)) => vsock_mode(&agent, port, forwards),
+        Some(Transport::HyperVsock(vmid, service)) => hypervsock_mode(&agent, vmid, service),
+        None => console_mode(&agent),
+    }
+}
+
+fn hypervsock_mode(agent: &Agent, vmid: [u8; 16], service: [u8; 16]) -> ExitCode {
+    loop {
+        let stream = match hypervsock::connect(vmid, service) {
+            Ok(s) => s,
+            Err(error) => {
+                eprintln!(
+                    "vmagent: no Hyper-V socket peer after retry budget: {error} (serving console instead)"
+                );
+                return console_mode(agent);
+            }
+        };
+        let mut reader = match stream.try_clone() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("vmagent: cannot duplicate Hyper-V socket: {e}");
+                return console_mode(agent);
+            }
+        };
+        let mut writer = stream;
+        let code = serve_stream(agent, &mut reader, &mut writer);
+        if code != 0 {
+            return ExitCode::from(code as u8);
+        }
+    }
+}
+
+/// `--vsock` mode: dial the host control port and serve the framed protocol
+/// over the connection. The console stdio is NOT served while this mode is
+/// active — the console stays diagnostics-out via stderr (the VZ helper
+/// mirrors it to its own stderr), so it cannot become a shadow control
+/// channel; there are no parallel channels.
+///
+/// Each dial is bounded-retry (the helper arms its listener after the VM
+/// starts, so pre-listener refusals are expected); on exhaustion the agent
+/// logs to stderr and serves the console for the rest of its lifetime — as
+/// PID 1 it must never exit on a dial failure. Because the host dials one
+/// request per connection, every clean frame-boundary EOF (`serve_stream`
+/// returning 0) is followed by a fresh dial. A framing violation keeps the
+/// fail-closed stdio semantics: exit non-zero, which as PID 1 kills the VM
+/// rather than risk desynchronization with its peer.
+fn vsock_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) -> ExitCode {
+    let mut forwards_started = false;
+    loop {
+        let stream = match vsock::connect_host(port) {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!(
+                    "vmagent: no vsock peer on host port {port} after the retry budget: \
+                     {error} (serving the console instead)"
+                );
+                return console_mode(agent);
+            }
+        };
+        if !forwards_started {
+            forwards_started = true;
+            for item in forwards.clone() {
+                let _ = std::thread::Builder::new()
+                    .name(format!("forward-{}", item.port))
+                    .spawn(move || {
+                        if let Err(e) = forward::serve(item) {
+                            eprintln!("vmagent: forward listener failed: {e}");
+                        }
+                    });
+            }
+        }
+        let mut reader = match stream.try_clone() {
+            Ok(reader) => reader,
+            Err(error) => {
+                eprintln!(
+                    "vmagent: cannot duplicate the vsock connection: {error} \
+                     (serving the console instead)"
+                );
+                return console_mode(agent);
+            }
+        };
+        let mut writer = stream;
+        let code = serve_stream(agent, &mut reader, &mut writer);
+        if code != 0 {
+            return ExitCode::from(code as u8);
+        }
+        // Clean frame-boundary EOF: the host closed its side; dial again
+        // for the next request.
+    }
+}
+
+/// The console stdio mode — the default transport and the `--vsock`
+/// fallback (identical serving loop).
+fn console_mode(agent: &Agent) -> ExitCode {
+    let code = serve_stream(agent, &mut std::io::stdin(), &mut std::io::stdout());
+    ExitCode::from(code as u8)
+}
+
+fn listen_mode(agent: &Agent, path: &PathBuf) -> ExitCode {
+    let raw = path.as_os_str().as_encoded_bytes();
+    if raw.is_empty() || raw.contains(&0) {
+        eprintln!("vmagent: invalid AF_UNIX listen path {path:?}");
+        return ExitCode::from(2);
+    }
+    // Remove a stale socket left by a previous run (bind would fail).
+    let _ = std::fs::remove_file(path);
+    let listener = match UnixListener::bind(path) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("vmagent: cannot bind {path:?}: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let permissions = std::fs::Permissions::from_mode(0o600);
+    if let Err(error) = std::fs::set_permissions(path, permissions) {
+        eprintln!("vmagent: cannot chmod {path:?}: {error} (continuing)");
+    }
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                let mut reader = match stream.try_clone() {
+                    Ok(reader) => reader,
+                    Err(error) => {
+                        eprintln!("vmagent: cannot duplicate connection: {error}");
+                        continue;
+                    }
+                };
+                let mut writer = stream;
+                let agent = agent.clone();
+                std::thread::spawn(move || {
+                    serve_stream(&agent, &mut reader, &mut writer);
+                });
+            }
+            Err(error) => eprintln!("vmagent: accept failed: {error} (continuing)"),
+        }
+    }
+    let _ = std::fs::remove_file(path);
+    let _ = std::io::stderr().flush();
+    ExitCode::SUCCESS
+}

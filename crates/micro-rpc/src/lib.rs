@@ -1,0 +1,252 @@
+//! vmcrate serial control protocol v1/v2 — transport-neutral client framing.
+//!
+//! Ported verbatim from `mod serial_rpc` in vmcrate's (tartctl repo)
+//! `src/guest_transport.rs`, split into a dialing trait pair
+//! ([`ByteStreamDialer`]/[`ByteStream`]), the wire helpers ([`framing`]), and
+//! a stateless client ([`SerialRpcClient`]). The v1 bytes are identical to
+//! the vmcrate implementation; the guest-side peer is
+//! `guest/agent-linux-x86_64/serial_relay.py` (copied unchanged into this
+//! repo).
+//!
+//! # v1 framing (all integers big-endian, one request per connection)
+//!
+//! - `frame = u32 length + payload`, `length <= MAX_FRAME_BYTES`; the server
+//!   closes the connection after exactly one reply.
+//! - `PING` (`0x50`, no body) -> reply payload: single `0x50` byte.
+//! - `EXEC` (`0x45`): `u32 argc` + `argc * (u32 len + bytes)` argv entries +
+//!   `u32 stdin_len` + stdin bytes. Reply: `0x45` + `u32 exit code` (0..=255,
+//!   the process exit code) + `u32 stdout_len` + stdout + `u32 stderr_len` +
+//!   stderr.
+//! - `ERROR` (`0x21`): `u32 len` + UTF-8 message — the relay refused the
+//!   request.
+//!
+//! Unknown opcodes, truncated replies, announced frames above the cap, and
+//! exit codes outside 0..=255 all fail closed. VM lifecycle (spawn/stop,
+//! teardown) stays with the backend/supervisor layer of this repo, never in
+//! the protocol client.
+//!
+//! # v2 additions
+//!
+//! The v2 revision adds the opcodes `STREAM` (persistent duplex channel for
+//! the broker pump), `CANCEL` (cancel an in-flight operation on the relay),
+//! `COPY_IN` / `EXPORT_DIFF` (bulk file transfer in/out, replacing v1's
+//! "bulk transfers stay off the control channel" stance), and a per-exec
+//! deadline field inside EXEC2 (v1 carries no deadline; the host
+//! bounds every exchange). The v1 framing stays byte-identical in v2: same
+//! length prefix, same cap, same one-request-per-connection rule, and v1
+//! `PING`/`EXEC`/`ERROR` keep their exact semantics — v2 only grows the
+//! opcode space. The client exposes versioned feature probing, EXEC2 and
+//! CANCEL; relay execution semantics are negotiated by the PING feature byte.
+
+pub mod dial;
+pub mod framing;
+
+#[cfg(unix)]
+pub mod unix;
+
+pub use dial::{ByteStream, ByteStreamDialer};
+pub use framing::{
+    ExecOutcome, MAX_FRAME_BYTES, MAX_TRANSFER_BLOB_BYTES, OP_CANCEL, OP_COPY_IN, OP_ERROR,
+    OP_EXEC, OP_EXEC2, OP_EXPORT_DIFF, OP_FEATURE_CANCEL, OP_FEATURE_EXEC2, OP_FEATURE_STREAM,
+    OP_FEATURE_V2, OP_PING, OP_STREAM, TransferEntry,
+};
+#[cfg(unix)]
+pub use unix::UnixSocketDialer;
+
+use anyhow::{Context, Result, anyhow, bail};
+use std::ffi::OsString;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Bounded exec/probe budgets, mirroring vmcrate's `ExecLimits` so the
+/// fail-closed verdicts stay identical on both sides of the wire.
+#[derive(Debug, Clone)]
+pub struct ExecLimits {
+    /// Hard wall-clock budget for one dial + request + reply exchange.
+    pub timeout: Duration,
+    /// Cap on the stdin bytes one EXEC may carry.
+    pub max_stdin_bytes: usize,
+    /// Cap on returned stdout; larger replies fail closed.
+    pub max_stdout_bytes: usize,
+    /// Cap on returned stderr; larger replies fail closed.
+    pub max_stderr_bytes: usize,
+}
+
+/// Bounded guest exec/probe channel speaking protocol v1 over any
+/// [`ByteStreamDialer`]. Stateless: every operation dials the endpoint once,
+/// exchanges one framed request/reply pair, and closes — nothing persists
+/// between calls, per the v1 one-request-per-connection rule.
+pub struct SerialRpcClient<D: ByteStreamDialer> {
+    dialer: D,
+}
+
+impl<D: ByteStreamDialer> SerialRpcClient<D> {
+    /// Bind the client to a dialer (endpoint selection lives in the dialer,
+    /// not here — the framing layer stays transport-neutral).
+    pub fn new(dialer: D) -> Self {
+        Self { dialer }
+    }
+
+    /// Health/ready probe: dial the endpoint and complete one `PING`
+    /// exchange within `budget`. A missing endpoint, a non-socket file, or a
+    /// silent relay all fail closed.
+    pub fn probe(&self, budget: Duration) -> Result<()> {
+        let deadline = deadline_after(budget, "serial RPC probe budget is out of range")?;
+        // No extra context: dial errors already describe the endpoint (and
+        // callers match on them, mirroring vmcrate's assertions).
+        let mut stream = self.dialer.dial(deadline)?;
+        let response = exchange(&mut stream, &[OP_PING], deadline)?;
+        if (response.len() == 1 || response.len() == 2) && response[0] == OP_PING {
+            return Ok(());
+        }
+        bail!(
+            "unexpected serial RPC reply opcode 0x{:02X} for ping",
+            response.first().copied().unwrap_or(0)
+        );
+    }
+
+    /// Bounded guest exec: argv and optional stdin in, exit status plus
+    /// bounded stdout/stderr out, the whole exchange capped by
+    /// `limits.timeout`. Unlike the vmcrate original (which enforced the
+    /// stdin cap one layer up), the cap is enforced here so an oversized
+    /// stdin fails closed before any byte moves.
+    pub fn exec(
+        &self,
+        argv: &[OsString],
+        input: Option<&[u8]>,
+        limits: ExecLimits,
+    ) -> Result<ExecOutcome> {
+        if argv.is_empty() {
+            bail!("guest command argv must not be empty");
+        }
+        let input = input.unwrap_or(&[]);
+        if input.len() > limits.max_stdin_bytes {
+            bail!(
+                "serial RPC stdin of {} bytes exceeds the {}-byte exec limit",
+                input.len(),
+                limits.max_stdin_bytes
+            );
+        }
+        let deadline = deadline_after(limits.timeout, "serial RPC timeout is out of range")?;
+        let request = framing::build_exec_request(argv, input)?;
+        let mut stream = self.dialer.dial(deadline)?;
+        let response = exchange(&mut stream, &request, deadline)?;
+        framing::parse_exec_reply(&response, &limits)
+    }
+
+    /// Request the relay's v2 feature bitmask using versioned PING.
+    pub fn probe_features(&self, budget: Duration) -> Result<u8> {
+        let deadline = deadline_after(budget, "serial RPC probe budget is out of range")?;
+        let mut stream = self.dialer.dial(deadline)?;
+        let response = exchange(&mut stream, &[OP_PING, 2], deadline)?;
+        if response.len() != 2
+            || response[0] != OP_PING
+            || response[1] & framing::OP_FEATURE_V2 == 0
+        {
+            bail!("malformed versioned serial RPC PING reply");
+        }
+        Ok(response[1])
+    }
+
+    /// Run EXEC2. `deadline` is an absolute Unix wall-clock deadline used by
+    /// the guest; the host exchange remains bounded to one day.
+    pub fn exec2(
+        &self,
+        argv: &[OsString],
+        stdin: Option<&[u8]>,
+        deadline: SystemTime,
+    ) -> Result<ExecOutcome> {
+        if argv.is_empty() {
+            bail!("guest command argv must not be empty");
+        }
+        let deadline_ms: u64 = deadline
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| anyhow!("EXEC2 deadline predates Unix epoch"))?
+            .as_millis()
+            .try_into()
+            .map_err(|_| anyhow!("EXEC2 deadline is out of range"))?;
+        let request = framing::build_exec2_request(argv, stdin.unwrap_or(&[]), deadline_ms)?;
+        let host_deadline = deadline_after(
+            Duration::from_secs(86400),
+            "serial RPC timeout is out of range",
+        )?;
+        let mut stream = self.dialer.dial(host_deadline)?;
+        let mut response = exchange(&mut stream, &request, host_deadline)?;
+        if response.first() == Some(&OP_ERROR) {
+            let message = framing::parse_error_reply(&response)
+                .context("malformed serial RPC ERROR reply")?;
+            bail!("serial RPC relay reported an error: {message}");
+        }
+        if response.first() != Some(&OP_EXEC2) {
+            bail!("unexpected serial RPC reply opcode for EXEC2");
+        }
+        response[0] = OP_EXEC;
+        let limits = ExecLimits {
+            timeout: Duration::from_secs(86400),
+            max_stdin_bytes: MAX_FRAME_BYTES,
+            max_stdout_bytes: MAX_FRAME_BYTES,
+            max_stderr_bytes: MAX_FRAME_BYTES,
+        };
+        framing::parse_exec_reply(&response, &limits)
+    }
+
+    /// Cancel an active process group and validate the echoed-id acknowledgement.
+    pub fn cancel(&self, exec_generation: u32, budget: Duration) -> Result<bool> {
+        let deadline = deadline_after(budget, "serial RPC cancel budget is out of range")?;
+        let mut stream = self.dialer.dial(deadline)?;
+        let response = exchange(
+            &mut stream,
+            &framing::build_cancel_request(exec_generation),
+            deadline,
+        )?;
+        if response.len() != 6
+            || response[0] != OP_CANCEL
+            || response[1..5] != exec_generation.to_be_bytes()
+            || response[5] > 1
+        {
+            bail!("malformed serial RPC CANCEL acknowledgement");
+        }
+        Ok(response[5] == 1)
+    }
+
+    pub fn copy_in(&self, entries: &[framing::TransferEntry], budget: Duration) -> Result<()> {
+        let request = framing::build_copy_in(entries)?;
+        let deadline = deadline_after(budget, "serial RPC timeout is out of range")?;
+        let mut stream = self.dialer.dial(deadline)?;
+        let response = exchange(&mut stream, &request, deadline)?;
+        if response.first() == Some(&OP_ERROR) {
+            bail!(
+                "serial RPC relay reported an error: {}",
+                framing::parse_error_reply(&response)?
+            );
+        }
+        if response != [OP_COPY_IN] {
+            bail!("malformed COPY_IN acknowledgement");
+        }
+        Ok(())
+    }
+
+    pub fn export_diff(&self, budget: Duration) -> Result<Vec<framing::TransferEntry>> {
+        let deadline = deadline_after(budget, "serial RPC timeout is out of range")?;
+        let mut stream = self.dialer.dial(deadline)?;
+        let response = exchange(&mut stream, &[OP_EXPORT_DIFF], deadline)?;
+        if response.first() == Some(&OP_ERROR) {
+            bail!(
+                "serial RPC relay reported an error: {}",
+                framing::parse_error_reply(&response)?
+            );
+        }
+        framing::parse_export_diff(&response)
+    }
+}
+
+/// One request, one reply, one connection — bounded by `deadline`.
+fn exchange<S: ByteStream>(stream: &mut S, request: &[u8], deadline: Instant) -> Result<Vec<u8>> {
+    framing::write_frame(stream, request, deadline)?;
+    framing::read_frame(stream, deadline)
+}
+
+fn deadline_after(budget: Duration, message: &'static str) -> Result<Instant> {
+    Instant::now()
+        .checked_add(budget)
+        .ok_or_else(|| anyhow!(message))
+}
