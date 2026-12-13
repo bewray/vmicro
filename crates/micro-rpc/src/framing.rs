@@ -15,7 +15,9 @@ use std::time::Instant;
 
 /// Wire opcodes (see the crate doc comment for the full v1 framing).
 pub const OP_PING: u8 = b'P';
+/// Execute a guest command using the v1 request and reply body.
 pub const OP_EXEC: u8 = b'E';
+/// Report a rejected or malformed request with a UTF-8 error message.
 pub const OP_ERROR: u8 = b'!';
 /// Persistent duplex stream request: u32 stream id, u32 purpose tag, bytes.
 pub const OP_STREAM: u8 = b'S';
@@ -23,12 +25,19 @@ pub const OP_STREAM: u8 = b'S';
 pub const OP_CANCEL: u8 = b'X';
 /// EXEC request with an absolute guest deadline in Unix milliseconds.
 pub const OP_EXEC2: u8 = b'e';
+/// Copy regular file entries into the guest workspace.
 pub const OP_COPY_IN: u8 = b'I';
+/// Return the guest workspace snapshot.
 pub const OP_EXPORT_DIFF: u8 = b'D';
+/// Maximum data bytes carried by one transfer entry.
 pub const MAX_TRANSFER_BLOB_BYTES: usize = 6 * 1024 * 1024;
+/// Advertises support for the v2 feature bitmask.
 pub const OP_FEATURE_V2: u8 = 0x01;
+/// Advertises support for persistent STREAM connections.
 pub const OP_FEATURE_STREAM: u8 = 0x02;
+/// Advertises support for cancelling an active operation.
 pub const OP_FEATURE_CANCEL: u8 = 0x04;
+/// Advertises support for deadline-bearing EXEC2 requests.
 pub const OP_FEATURE_EXEC2: u8 = 0x08;
 /// Hard cap for one protocol frame in either direction. The serial RPC
 /// channel v1 has no verified bulk design, so anything larger fails closed.
@@ -38,23 +47,33 @@ pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// 0..=255; signal conventions (e.g. 128 + N) are the relay's, not ours.
 #[derive(Debug)]
 pub struct ExecOutcome {
+    /// Guest process exit code, including relay signal conventions.
     pub exit_code: u8,
+    /// Bytes captured from guest stdout.
     pub stdout: Vec<u8>,
+    /// Bytes captured from guest stderr.
     pub stderr: Vec<u8>,
 }
 
 /// STREAM open request body, including opcode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamRequest {
+    /// Identifier used for subsequent frames on this stream.
     pub stream_id: u32,
+    /// Caller-defined purpose tag associated with the stream.
     pub purpose_tag: u32,
+    /// Optional bytes following the fixed STREAM request fields.
     pub initial: Vec<u8>,
 }
 
+/// Regular file entry encoded by COPY_IN or EXPORT_DIFF.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferEntry {
+    /// Guest-relative path bytes for this file.
     pub path: Vec<u8>,
+    /// File permission bits carried on the wire.
     pub mode: u32,
+    /// Complete file contents, limited by [`MAX_TRANSFER_BLOB_BYTES`].
     pub data: Vec<u8>,
 }
 
@@ -119,19 +138,24 @@ fn decode_entries(payload: &[u8], opcode: u8) -> Result<Vec<TransferEntry>> {
     }
     Ok(entries)
 }
+/// Encode COPY_IN entries into a bounded protocol payload.
 pub fn build_copy_in(entries: &[TransferEntry]) -> Result<Vec<u8>> {
     encode_entries(OP_COPY_IN, entries)
 }
+/// Decode a COPY_IN payload, rejecting malformed entries and trailing bytes.
 pub fn parse_copy_in(payload: &[u8]) -> Result<Vec<TransferEntry>> {
     decode_entries(payload, OP_COPY_IN)
 }
+/// Encode workspace entries into an EXPORT_DIFF reply payload.
 pub fn build_export_diff(entries: &[TransferEntry]) -> Result<Vec<u8>> {
     encode_entries(OP_EXPORT_DIFF, entries)
 }
+/// Decode an EXPORT_DIFF payload, rejecting malformed entries and trailing bytes.
 pub fn parse_export_diff(payload: &[u8]) -> Result<Vec<TransferEntry>> {
     decode_entries(payload, OP_EXPORT_DIFF)
 }
 
+/// Encode a STREAM open payload with its id, purpose, and optional initial bytes.
 pub fn build_stream_request(stream_id: u32, purpose_tag: u32, initial: &[u8]) -> Result<Vec<u8>> {
     let mut out = vec![OP_STREAM];
     put_u32(&mut out, stream_id);
@@ -141,6 +165,7 @@ pub fn build_stream_request(stream_id: u32, purpose_tag: u32, initial: &[u8]) ->
     Ok(out)
 }
 
+/// Decode a STREAM open payload and validate its fixed-width header.
 pub fn parse_stream_request(payload: &[u8]) -> Result<StreamRequest> {
     ensure_payload_size(payload)?;
     if payload.first() != Some(&OP_STREAM) {
@@ -159,12 +184,14 @@ pub fn parse_stream_request(payload: &[u8]) -> Result<StreamRequest> {
     })
 }
 
+/// Encode a CANCEL request for the supplied process-group or stream id.
 pub fn build_cancel_request(id: u32) -> Vec<u8> {
     let mut out = vec![OP_CANCEL];
     put_u32(&mut out, id);
     out
 }
 
+/// Decode a CANCEL request, rejecting payloads with an invalid size or opcode.
 pub fn parse_cancel_request(payload: &[u8]) -> Result<u32> {
     ensure_payload_size(payload)?;
     if payload.len() != 5 || payload.first() != Some(&OP_CANCEL) {

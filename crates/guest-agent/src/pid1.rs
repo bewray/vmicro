@@ -43,6 +43,7 @@ fn pids_setup_plan() -> [&'static str; 5] {
 /// Reaper cadence: bounded zombie backlog with negligible idle cost.
 const REAP_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Install PID-1 signal handling, reaping, mounts, limits, and console setup.
 pub fn install() {
     install_sigterm_handler();
     spawn_reaper();

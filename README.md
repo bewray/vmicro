@@ -9,22 +9,22 @@ agent work. The providers are at different stages:
 - **Windows** — Hyper-V provider implemented and host-probed; live checks need a real Hyper-V host.
 - **Linux** — Firecracker provider implemented and host-probed; live checks need a real KVM host.
 
-The guest control path is the **vmcrate serial control protocol** — a
-length-prefixed framed protocol over the VM's serial console (PING/EXEC in
-v1), implemented host-side in `crates/micro-rpc` and guest-side by the Rust
-agent `crates/guest-agent` (`vmagent`), which runs as PID 1 in the micro
-guest image; `guest/agent-linux-x86_64/serial_relay.py` remains the python
-reference peer for the test suites. Spec:
+The guest control path is the **vmcrate serial control protocol**: a
+length-prefixed protocol over the VM's serial console (PING/EXEC in v1).
+`crates/micro-rpc` implements the host side. The Rust agent in
+`crates/guest-agent` (`vmagent`) implements the guest side and runs as PID 1
+in the micro guest image. `guest/agent-linux-x86_64/serial_relay.py` remains
+the Python reference peer for the test suites. Spec:
 [`docs/protocol.md`](docs/protocol.md).
 
 ## Relationship to vmcrate
 
-vmicro is consumed by vmcrate as a **pinned external binary**, following the
-house external-pinned-binary pattern (vmcrate ADR-0001): vmcrate holds a
-thin adapter that shells out to the pinned `vmicro` binary over the
-documented CLI/exit-code contract (checksum pin via the `MICRO_BIN` config
-key) — no Rust dependency between the two repos, fail-closed on any
-mismatch. That contract is drafted in
+vmcrate consumes vmicro as a **pinned external binary**, following the
+house external-pinned-binary pattern (vmcrate ADR-0001). `backends/micro.rs`
+invokes the pinned `vmicro` binary through the documented CLI and exit-code
+contract, using the `MICRO_BIN` configuration key for its checksum. The two
+repositories have no Rust dependency between them. A checksum mismatch fails
+closed. That contract is drafted in
 [`docs/contract.md`](docs/contract.md) (**DRAFT, pending architect
 review**). The repo split decision lives in vmcrate's
 `docs/plan/micro-runner-backlog.md` ("Repo split", 2026-12-12).

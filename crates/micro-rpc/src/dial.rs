@@ -14,8 +14,10 @@ pub mod named_pipe;
 
 /// Concrete transport selected by the host platform.
 pub enum DialerKind {
+    /// Unix-domain socket transport available on Unix hosts.
     #[cfg(unix)]
     Unix(crate::unix::UnixSocketDialer),
+    /// Named-pipe transport available on Windows hosts.
     #[cfg(windows)]
     NamedPipe(named_pipe::NamedPipeDialer),
 }

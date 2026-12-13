@@ -116,17 +116,21 @@ pub const DEFAULT_WORKSPACE: &str = "/workspace";
 /// frame boundary is no longer knowable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rejection {
+    /// The request was refused while frame alignment remains usable.
     Refused(String),
+    /// The request made the stream unsafe to continue serving.
     Fatal(String),
 }
 
 impl Rejection {
+    /// Return the diagnostic sent to the peer in an ERROR frame.
     pub fn message(&self) -> &str {
         match self {
             Rejection::Refused(message) | Rejection::Fatal(message) => message,
         }
     }
 
+    /// Whether the rejection requires the serving loop to stop.
     pub fn fatal(&self) -> bool {
         matches!(self, Rejection::Fatal(_))
     }
@@ -144,12 +148,14 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// Create a handler whose transfer operations are rooted at `workspace`.
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
             workspace: workspace.into(),
         }
     }
 
+    /// Return the workspace root used for guest file transfers.
     pub fn workspace(&self) -> &Path {
         &self.workspace
     }

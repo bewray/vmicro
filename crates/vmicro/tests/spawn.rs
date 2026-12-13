@@ -1,4 +1,5 @@
 #![cfg(unix)]
+//! Spawn dispatch checks for runtime selection, spec translation, and errors.
 
 use serde_json::{Value, json};
 use std::fs::File;

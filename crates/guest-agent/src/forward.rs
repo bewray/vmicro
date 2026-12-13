@@ -5,11 +5,15 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// Guest vsock port and local Unix socket destination for one forward.
 pub struct Forward {
+    /// Guest vsock port, excluding the reserved control port 1024.
     pub port: u16,
+    /// Absolute in-guest Unix socket path receiving forwarded connections.
     pub socket: PathBuf,
 }
 
+/// Parse and validate a `<port>:<absolute-socket>` forwarding specification.
 pub fn parse(value: &str) -> Result<Forward, String> {
     let (port, socket) = value
         .split_once(':')
@@ -70,6 +74,7 @@ fn listener(_: u16) -> io::Result<UnixStream> {
     ))
 }
 
+/// Listen on the configured guest vsock port and bridge accepted connections.
 pub fn serve(forward: Forward) -> io::Result<()> {
     let listener = listener(forward.port)?;
     eprintln!(

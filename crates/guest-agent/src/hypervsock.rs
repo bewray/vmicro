@@ -3,10 +3,14 @@
 use std::time::Instant;
 use std::{io, os::unix::net::UnixStream, time::Duration};
 
+/// Linux AF_HYPERV address family number.
 pub const AF_HYPERV: u16 = 43;
+/// Delay between failed Hyper-V socket connection attempts.
 pub const RETRY_INTERVAL: Duration = Duration::from_millis(250);
+/// Maximum time spent retrying a Hyper-V socket connection.
 pub const CONNECT_BUDGET: Duration = Duration::from_secs(30);
 
+/// Parse a UUID-shaped or compact hexadecimal identifier into 16 bytes.
 pub fn parse_hex_id(value: &str) -> Result<[u8; 16], String> {
     let compact = value.replace('-', "");
     if compact.len() != 32 {
@@ -22,13 +26,19 @@ pub fn parse_hex_id(value: &str) -> Result<[u8; 16], String> {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Linux guest ABI layout for an AF_HYPERV socket address.
 pub struct SockAddrHv {
+    /// Address family, set to [`AF_HYPERV`].
     pub family: u16,
+    /// Reserved ABI field, which must be zero.
     pub reserved: u16,
+    /// Target VM identifier in network byte order.
     pub vmid: [u8; 16],
+    /// Target service identifier in network byte order.
     pub service: [u8; 16],
 }
 
+/// Build the socket address for a target VM and service.
 pub fn sockaddr_hv(vmid: [u8; 16], service: [u8; 16]) -> SockAddrHv {
     SockAddrHv {
         family: AF_HYPERV,
@@ -39,6 +49,7 @@ pub fn sockaddr_hv(vmid: [u8; 16], service: [u8; 16]) -> SockAddrHv {
 }
 
 #[cfg(target_os = "linux")]
+/// Connect to the target Hyper-V socket, retrying within [`CONNECT_BUDGET`].
 pub fn connect(vmid: [u8; 16], service: [u8; 16]) -> io::Result<UnixStream> {
     use std::{mem, os::fd::FromRawFd};
     let deadline = Instant::now() + CONNECT_BUDGET;
@@ -72,6 +83,7 @@ pub fn connect(vmid: [u8; 16], service: [u8; 16]) -> io::Result<UnixStream> {
 }
 
 #[cfg(not(target_os = "linux"))]
+/// Return an unsupported error because AF_HYPERV requires a Linux guest.
 pub fn connect(_: [u8; 16], _: [u8; 16]) -> io::Result<UnixStream> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

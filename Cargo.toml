@@ -5,3 +5,15 @@ members = ["crates/guest-agent", "crates/micro-rpc", "crates/vmicro"]
 [workspace.package]
 version = "0.1.0-beta.1"
 edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+non_ascii_idents = "deny"
+unused_qualifications = "warn"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+correctness = "deny"
+suspicious = "warn"
+complexity = "warn"
+perf = "warn"

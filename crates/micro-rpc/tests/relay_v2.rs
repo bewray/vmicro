@@ -1,4 +1,5 @@
 #![cfg(unix)]
+//! Interoperability checks between the Rust client and the v2 reference relay.
 
 use micro_rpc::{ExecLimits, SerialRpcClient, UnixSocketDialer};
 use std::path::PathBuf;

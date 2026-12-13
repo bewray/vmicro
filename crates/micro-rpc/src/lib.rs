@@ -138,10 +138,7 @@ impl<D: ByteStreamDialer> SerialRpcClient<D> {
         let deadline = deadline_after(budget, "serial RPC probe budget is out of range")?;
         let mut stream = self.dialer.dial(deadline)?;
         let response = exchange(&mut stream, &[OP_PING, 2], deadline)?;
-        if response.len() != 2
-            || response[0] != OP_PING
-            || response[1] & framing::OP_FEATURE_V2 == 0
-        {
+        if response.len() != 2 || response[0] != OP_PING || response[1] & OP_FEATURE_V2 == 0 {
             bail!("malformed versioned serial RPC PING reply");
         }
         Ok(response[1])
@@ -208,7 +205,8 @@ impl<D: ByteStreamDialer> SerialRpcClient<D> {
         Ok(response[5] == 1)
     }
 
-    pub fn copy_in(&self, entries: &[framing::TransferEntry], budget: Duration) -> Result<()> {
+    /// Copy bounded regular-file entries into the guest workspace.
+    pub fn copy_in(&self, entries: &[TransferEntry], budget: Duration) -> Result<()> {
         let request = framing::build_copy_in(entries)?;
         let deadline = deadline_after(budget, "serial RPC timeout is out of range")?;
         let mut stream = self.dialer.dial(deadline)?;
@@ -225,7 +223,8 @@ impl<D: ByteStreamDialer> SerialRpcClient<D> {
         Ok(())
     }
 
-    pub fn export_diff(&self, budget: Duration) -> Result<Vec<framing::TransferEntry>> {
+    /// Retrieve the guest workspace snapshot as bounded transfer entries.
+    pub fn export_diff(&self, budget: Duration) -> Result<Vec<TransferEntry>> {
         let deadline = deadline_after(budget, "serial RPC timeout is out of range")?;
         let mut stream = self.dialer.dial(deadline)?;
         let response = exchange(&mut stream, &[OP_EXPORT_DIFF], deadline)?;

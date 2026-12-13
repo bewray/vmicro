@@ -129,9 +129,9 @@ killed`, and CANCEL acknowledgement bytes are identical. vmagent's AF_UNIX
 group whose EXEC is still draining on another connection (the sequential
 console mode keeps the relay's limitation). vmagent fails closed for STREAM
 with ERROR `stream op not supported by agent v2.0`; no partial stream
-behavior is implemented. One policy delta: because the COPY_IN request
-carries no allow-hidden flag byte; both peers refuse hidden path components unconditionally in v1
-(leading-dot entries) outright, in addition to the shared refusals
+behavior is implemented. One policy delta: the COPY_IN request carries no
+allow-hidden flag byte, so both peers refuse hidden path components
+(leading-dot entries) in v1, in addition to the shared refusals
 (absolute paths, `..`, empty/`.` components, `.git/hooks`, symlink
 components); its EXPORT_DIFF snapshot reply is capped at
 `MAX_FRAME_BYTES - 13` exactly like the relay's.

@@ -7,7 +7,7 @@
 
 - vmcrate does **not** depend on vmicro as a Rust crate. It consumes a
   pinned external `vmicro` binary through a thin `backends/micro.rs`
-  adapter that shells out per operation.
+  adapter, which invokes it for each operation.
 - vmcrate pins the binary by checksum via a `MICRO_BIN` config key (the
   pattern of the removed `OPENVMM_BIN`). A missing/mismatched binary or an
   unexpected exit code fails closed.

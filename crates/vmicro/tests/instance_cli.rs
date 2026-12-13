@@ -1,4 +1,5 @@
 #![cfg(unix)]
+//! CLI contract checks against a local reference relay process.
 
 use serde_json::json;
 use std::os::unix::process::CommandExt;

@@ -85,10 +85,15 @@ fn validate_port(port: u32) -> io::Result<()> {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SockAddrVm {
+    /// Address family, set to [`AF_VSOCK`].
     pub svm_family: u16,
+    /// Reserved ABI field, which must be zero.
     pub svm_reserved1: u16,
+    /// Destination vsock port in host byte order.
     pub svm_port: u32,
+    /// Destination context identifier in host byte order.
     pub svm_cid: u32,
+    /// Reserved trailing bytes, all zero.
     pub svm_zero: [u8; 4],
 }
 
@@ -331,7 +336,7 @@ mod tests {
 
     #[test]
     fn sockaddr_vm_is_16_bytes_with_zeroed_tail_and_native_port_cid() {
-        assert_eq!(std::mem::size_of::<SockAddrVm>(), 16);
+        assert_eq!(size_of::<SockAddrVm>(), 16);
         let addr = sockaddr_vm(VMADDR_CID_HOST, u32::MAX);
         assert_eq!(addr.svm_port, u32::MAX);
         assert_eq!(addr.svm_cid, VMADDR_CID_HOST);
