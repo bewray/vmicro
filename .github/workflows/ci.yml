@@ -70,8 +70,8 @@ jobs:
           # Pin this URL to a verified automattic/harper release tag when available.
           curl -fsSL https://github.com/automattic/harper/releases/latest/download/harper-cli-x86_64-unknown-linux-gnu.tar.gz -o /tmp/harper-cli.tar.gz
           tar -xzf /tmp/harper-cli.tar.gz -C /tmp
-          chmod +x /tmp/harper
-          sudo install /tmp/harper /usr/local/bin/harper
+          chmod +x /tmp/harper-cli
+          sudo install /tmp/harper-cli /usr/local/bin/harper
       - run: harper lint --quiet --only ThatThan README.md docs/contract.md docs/kernel.md docs/protocol.md docs/vz-helper.md
 
   audit:
