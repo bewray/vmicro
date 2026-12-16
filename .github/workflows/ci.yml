@@ -111,6 +111,45 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  windows-host-cli-contract:
+    name: windows-2025 host CLI refusal contract (no Hyper-V)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/windows-native'
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
+      # Separate compile-only step: Unix-only targets may compile to empty
+      # harnesses. The Linux guest-agent is not a Windows host test target.
+      - name: Compile Windows host test targets without running them
+        timeout-minutes: 15
+        run: cargo test --locked -p vmicro -p micro-rpc --all-targets --no-run
+      - name: Execute the Windows CLI contract fixture and record counts
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $testOutput = 'windows-cli-contract.txt'
+          cargo test --locked -p vmicro --test windows_cli -- --test-threads=1 | Tee-Object -FilePath $testOutput
+          $exitCode = $LASTEXITCODE
+          $summary = @(Select-String -Path $testOutput -Pattern '^test result: .*' | ForEach-Object { $_.Line })
+          Add-Content $env:GITHUB_STEP_SUMMARY "Windows host CLI contract (not Windows VM runtime or Hyper-V)"
+          Add-Content $env:GITHUB_STEP_SUMMARY "Native cargo exit: $exitCode"
+          if ($summary.Count -gt 0) {
+            Add-Content $env:GITHUB_STEP_SUMMARY $summary
+          } else {
+            Add-Content $env:GITHUB_STEP_SUMMARY 'No libtest result was emitted.'
+          }
+          if ($exitCode -ne 0) { exit $exitCode }
+          if ($summary.Count -ne 1 -or $summary[0] -notmatch '^test result: ok\. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;') {
+            throw 'The exact Windows CLI diagnostic must execute all three contract tests.'
+          }
+
   lints:
     name: spelling and prose
     runs-on: ubuntu-latest

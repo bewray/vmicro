@@ -12,11 +12,17 @@
 //! The adopted contract is documented in `docs/contract.md`.
 
 use clap::{Parser, Subcommand};
+#[cfg(unix)]
 use micro_rpc::{ExecLimits, SerialRpcClient, UnixSocketDialer};
+#[cfg(any(unix, test))]
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(any(unix, all(windows, test)))]
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(unix)]
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -24,11 +30,16 @@ use std::os::unix::process::CommandExt;
 
 #[cfg(unix)]
 mod firecracker;
-#[cfg_attr(not(windows), allow(dead_code))]
+// The experimental Hyper-V implementation is not in the production binary.
+// Retain its planning fixtures as tests.
+#[cfg(test)]
+#[allow(dead_code, unused_imports)]
 mod hyperv;
+#[cfg(unix)]
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod transfer;
 
+#[cfg(unix)]
 #[derive(Debug, Default, Deserialize)]
 struct Config {
     platform_runtime: Option<PathBuf>,
@@ -41,12 +52,11 @@ struct Config {
     fc_uid: Option<u32>,
     #[cfg(target_os = "linux")]
     fc_gid: Option<u32>,
-    #[cfg(windows)]
-    hyperv_powershell: Option<PathBuf>,
     #[serde(flatten)]
     unknown: std::collections::BTreeMap<String, toml::Value>,
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 struct ResolvedPaths {
     config_path: PathBuf,
@@ -54,6 +64,7 @@ struct ResolvedPaths {
     state_dir: PathBuf,
 }
 
+#[cfg(unix)]
 fn resolve_paths() -> Result<ResolvedPaths, String> {
     let config_path = if let Some(path) = std::env::var_os("VMICRO_CONFIG") {
         PathBuf::from(path)
@@ -114,6 +125,7 @@ fn resolve_paths() -> Result<ResolvedPaths, String> {
     })
 }
 
+#[cfg(any(unix, all(windows, test)))]
 fn append_log(state_dir: &std::path::Path, line: &str) {
     use std::fs::OpenOptions;
     if std::fs::create_dir_all(state_dir).is_err() {
@@ -133,6 +145,8 @@ fn append_log(state_dir: &std::path::Path, line: &str) {
 /// external binary.
 #[derive(Parser)]
 #[command(name = "vmicro", version, about)]
+// Windows handles only the standalone version query ourselves, with checksum.
+#[cfg_attr(windows, command(disable_version_flag = true))]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -189,29 +203,18 @@ fn version_line() -> String {
 
 fn main() -> ExitCode {
     #[cfg(windows)]
-    if let Some(args) = std::env::args_os()
+    let print_version = {
+        let mut arguments = std::env::args_os().skip(1);
+        let version_flag = arguments
+            .next()
+            .is_some_and(|arg| arg == "--version" || arg == "-V");
+        version_flag && arguments.next().is_none()
+    };
+    #[cfg(not(windows))]
+    let print_version = std::env::args_os()
         .skip(1)
-        .collect::<Vec<_>>()
-        .strip_prefix(&["__hyperv-bridge".into()])
-    {
-        if args.len() == 2 {
-            let name = args[0].to_string_lossy();
-            let text = args[1].to_string_lossy();
-            let bytes = match parse_guid(&text) {
-                Some(v) => v,
-                None => return ExitCode::from(2),
-            };
-            if let Err(error) = hyperv::bridge_main(&name, &bytes) {
-                eprintln!("vmicro bridge: {error}");
-                return ExitCode::from(1);
-            }
-            return ExitCode::SUCCESS;
-        }
-    }
-    if std::env::args_os()
-        .skip(1)
-        .any(|arg| arg == "--version" || arg == "-V")
-    {
+        .any(|arg| arg == "--version" || arg == "-V");
+    if print_version {
         println!("{}", version_line());
         return ExitCode::SUCCESS;
     }
@@ -219,6 +222,7 @@ fn main() -> ExitCode {
     ExitCode::from(run(cli.command))
 }
 
+#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 struct Instance {
     pid: u32,
@@ -235,25 +239,14 @@ struct Instance {
     forwards: Vec<ForwardSpec>,
 }
 
+#[cfg(any(unix, test))]
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 struct ForwardSpec {
     port: u16,
     guest_socket: String,
 }
 
-#[cfg(windows)]
-fn parse_guid(value: &str) -> Option<[u8; 16]> {
-    let compact = value.replace('-', "");
-    if compact.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&compact[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
-}
-
+#[cfg(unix)]
 fn instance_dir(name: &str, state_dir: &std::path::Path) -> Result<PathBuf, String> {
     validate_name(name)?;
     Ok(state_dir.join(name))
@@ -271,6 +264,7 @@ fn validate_name(name: &str) -> Result<(), String> {
     }
     Ok(())
 }
+#[cfg(unix)]
 fn read_instance(name: &str, paths: &ResolvedPaths) -> Result<(PathBuf, Instance), String> {
     let dir = instance_dir(name, &paths.state_dir)?;
     let path = dir.join("instance.json");
@@ -282,6 +276,7 @@ fn read_instance(name: &str, paths: &ResolvedPaths) -> Result<(PathBuf, Instance
     }
     Ok((dir, instance))
 }
+#[cfg(unix)]
 fn run(command: Command) -> u8 {
     let paths = match resolve_paths() {
         Ok(paths) => paths,
@@ -304,6 +299,34 @@ fn run(command: Command) -> u8 {
     }
 }
 
+// Refuse before path resolution (which writes a log), stdin or any
+// platform operation. A Windows on-disk marker does not establish VM identity.
+#[cfg(windows)]
+fn run(command: Command) -> u8 {
+    let operation = match command {
+        Command::Status { name } => {
+            if let Err(error) = validate_name(&name) {
+                eprintln!("{error}");
+                return 2;
+            }
+            println!(
+                "{}",
+                serde_json::json!({"name":name,"state":"unknown","pid":null,"image":null})
+            );
+            "status"
+        }
+        Command::Spawn => "spawn",
+        Command::Exec { .. } => "exec",
+        Command::CopyIn { .. } => "copy-in",
+        Command::ExportDiff { .. } => "export-diff",
+        Command::Stop { .. } => "stop",
+    };
+    eprintln!("{operation}: unsupported on Windows; Hyper-V runtime is not enabled");
+    // Do not use 129: older callers can treat that as absence.
+    2
+}
+
+#[cfg(any(unix, test))]
 #[derive(Debug, Deserialize, Serialize)]
 struct SpawnInput {
     name: String,
@@ -322,6 +345,7 @@ struct SpawnInput {
     forwards: Vec<ForwardSpec>,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Serialize)]
 struct HelperSpawnSpec<'a> {
     kernel: &'a std::path::Path,
@@ -335,6 +359,7 @@ struct HelperSpawnSpec<'a> {
     vsock_port_id: u16,
 }
 
+#[cfg(any(unix, test))]
 fn resolve_spawn_spec(mut spec: SpawnInput) -> Result<(PathBuf, PathBuf, SpawnInput), String> {
     validate_name(&spec.name)?;
     if let Some(owner) = &spec.owner_run_id {
@@ -374,6 +399,7 @@ fn resolve_spawn_spec(mut spec: SpawnInput) -> Result<(PathBuf, PathBuf, SpawnIn
     Ok((kernel, rootfs, spec))
 }
 
+#[cfg(any(unix, test))]
 fn validate_forwards(forwards: &[ForwardSpec]) -> Result<(), String> {
     if forwards.len() > 8 {
         return Err("forwards exceeds limit 8".into());
@@ -399,6 +425,7 @@ fn validate_forwards(forwards: &[ForwardSpec]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(unix, test))]
 fn forwarded_cmdline(forwards: &[ForwardSpec]) -> Result<String, String> {
     const MAX: usize = 2048;
     let mut line = String::from(
@@ -568,94 +595,6 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
     }
 }
 
-#[cfg(windows)]
-fn spawn(paths: &ResolvedPaths) -> u8 {
-    let mut input = Vec::new();
-    if let Err(e) = std::io::stdin().read_to_end(&mut input) {
-        eprintln!("spawn: stdin: {e}");
-        return 2;
-    }
-    let spec: SpawnInput = match serde_json::from_slice(&input) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("spawn: invalid spec: {e}");
-            return 2;
-        }
-    };
-    if let Err(e) = validate_name(&spec.name).and_then(|_| {
-        if spec.cpu == 0 {
-            return Err("cpu must be positive".into());
-        }
-        if spec.memory_mb == 0 {
-            return Err("memory_mb must be positive".into());
-        }
-        Ok(())
-    }) {
-        eprintln!("spawn: {e}");
-        return 2;
-    }
-    let image = match (
-        spec.image.clone(),
-        spec.kernel.as_ref(),
-        spec.rootfs.as_ref(),
-    ) {
-        (Some(image), None, None) => image,
-        _ => {
-            eprintln!(
-                "spawn: Windows Hyper-V requires image (vhdx + boot ESP); kernel/rootfs input is unsupported"
-            );
-            return 2;
-        }
-    };
-    let dir = paths.state_dir.join(&spec.name);
-    let overlay = spec
-        .overlay
-        .clone()
-        .unwrap_or_else(|| dir.join("rootfs-overlay.vhdx"));
-    let hyper_spec = hyperv::SpawnSpec {
-        name: spec.name.clone(),
-        image: image.clone(),
-        overlay,
-        cpu: spec.cpu,
-        memory_mb: spec.memory_mb,
-    };
-    let powershell = paths
-        .config
-        .hyperv_powershell
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("powershell"));
-    if let Err(e) = hyperv::spawn_hyper_v(&hyper_spec, &paths.state_dir, &powershell) {
-        eprintln!("spawn: {e}");
-        return 2;
-    }
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        eprintln!("spawn: state directory: {e}");
-        return 2;
-    }
-    let instance = Instance {
-        pid: std::process::id(),
-        socket_path: hyperv::rpc_pipe(&spec.name),
-        image: image.to_string_lossy().into_owned(),
-        created_unix: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-        service_id: Some(hyperv::format_guid(&hyperv::service_id(&spec.name))),
-        hyperv_vmid: Some("00000000-0000-0000-0000-000000000000 (listener wildcard)".into()),
-        owner_run_id: spec.owner_run_id.clone(),
-        forwards: spec.forwards.clone(),
-    };
-    match serde_json::to_vec(&instance)
-        .and_then(|bytes| std::fs::write(dir.join("instance.json"), bytes).map_err(Into::into))
-    {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("spawn: write instance registry: {e}");
-            2
-        }
-    }
-}
-
 #[cfg(unix)]
 fn exec_with_stdin(
     helper: &std::path::Path,
@@ -691,6 +630,7 @@ fn exec_with_stdin(
     command.exec()
 }
 
+#[cfg(unix)]
 fn runtime_path(paths: &ResolvedPaths) -> Result<(PathBuf, &'static str), String> {
     if let Some(path) = std::env::var_os("VMICRO_VZ_HELPER") {
         let path = PathBuf::from(path);
@@ -746,7 +686,7 @@ fn transfer_client(
     let dialer = UnixSocketDialer::new(instance.socket_path).map_err(|e| e.to_string())?;
     Ok(SerialRpcClient::new(dialer))
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn transfer_client(
     name: &str,
     paths: &ResolvedPaths,
@@ -811,6 +751,7 @@ impl micro_rpc::ByteStreamDialer for HostDialer {
         }
     }
 }
+#[cfg(unix)]
 fn copy(name: &str, src: &std::path::Path, dst: &std::path::Path, paths: &ResolvedPaths) -> u8 {
     if dst != std::path::Path::new("/workspace") {
         eprintln!("COPY_IN destination must be /workspace");
@@ -874,6 +815,7 @@ fn tar_octal(field: &mut [u8], value: u64) {
     let s = format!("{:0width$o}\0", value, width = field.len() - 1);
     field.copy_from_slice(&s.as_bytes()[s.len() - field.len()..]);
 }
+#[cfg(unix)]
 fn export(name: &str, out: &std::path::Path, paths: &ResolvedPaths) -> u8 {
     #[cfg(target_os = "linux")]
     let result = transfer_client(name, paths).and_then(|client| {
@@ -892,6 +834,7 @@ fn export(name: &str, out: &std::path::Path, paths: &ResolvedPaths) -> u8 {
         }
     }
 }
+#[cfg(unix)]
 fn status(name: &str, paths: &ResolvedPaths) -> u8 {
     let (pid, image, state) = match read_instance(name, paths) {
         Ok((_, i)) => {
@@ -922,6 +865,7 @@ fn status(name: &str, paths: &ResolvedPaths) -> u8 {
     );
     if state == "unknown" { 129 } else { 0 }
 }
+#[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
     unsafe {
         libc::kill(pid as i32, 0) == 0
@@ -948,6 +892,7 @@ fn client_for_instance(name: &str, i: &Instance) -> Option<SerialRpcClient<HostD
 /// Stop an instance, treating successful SIGKILL delivery as termination.
 /// A process owned by an external parent may remain as a zombie until that
 /// parent reaps it; vmicro cannot observe or act on that residual state.
+#[cfg(unix)]
 fn stop(name: &str, paths: &ResolvedPaths) -> u8 {
     let (dir, instance) = match read_instance(name, paths) {
         Ok(v) => v,
@@ -1040,7 +985,7 @@ fn exec(name: &str, timeout_ms: u64, argv: Vec<std::ffi::OsString>, paths: &Reso
     };
     exec_with_client(client, timeout_ms, argv)
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn exec(name: &str, timeout_ms: u64, argv: Vec<std::ffi::OsString>, paths: &ResolvedPaths) -> u8 {
     let (_, instance) = match read_instance(name, paths) {
         Ok(v) => v,

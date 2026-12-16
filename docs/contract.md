@@ -119,27 +119,17 @@ jailer process and removes the network namespace.
 
 ### Windows Hyper-V provider
 
-On Windows, `spawn` uses PowerShell cmdlets from the Hyper-V module. The
-optional `hyperv_powershell` config key selects the executable (default
-`powershell`). Calls pass each PowerShell argument separately and have a
-60-second timeout. The image directory must contain `rootfs.vhdx` and
-`boot-esp.vhdx`; raw `rootfs.ext4` image directories are unsupported. The
-provider creates a differencing root disk, a Generation 2 VM, disconnects its
-network adapter (NIC-less by contract), assigns a named-pipe serial console,
-and starts it. Before `Start-VM`, vmicro launches a detached host bridge that
-listens on AF_HYPERV and forwards accepted connections to
-`\\.\pipe\vmicro-<name>`. The service GUID is a stable UUID-shaped hash of
-the instance name and is recorded in `instance.json` with the listener
-wildcard VMID. Hyper-V exposes hvsocket services to the parent partition by
-default; the guest dials the parent partition VMID and this service GUID.
-The guest boot configuration supplies `--hypervsock-vmid` as 32 hex digits
-and `--hypervsock-service` as the service UUID because the parent partition
-VMID is host configuration. `socket_path` remains the named pipe. HCS is not
-used as a fallback.
+This Windows build is **compile scaffolding only**. `spawn`, `exec`,
+`copy-in`, `export-diff`, and `stop` refuse with exit 2 before reading
+stdin, resolving state paths, contacting a guest, or changing VM state.
+`status` reports `unknown` (null PID and image) and exits 2 rather than
+reporting that the VM is absent. Existing metadata is not proof of an
+owned Hyper-V instance. Help and version remain available.
 
-The Windows provider, AF_HYPERV bridge, and named-pipe runtime are **host-probed only**: CI does
-not have a live Windows Hyper-V host, so shim argv tests do not prove that VM
-creation, console wiring, or named-pipe RPC works on Windows.
+The Hyper-V plan and its test fixtures do not constitute a runnable
+provider. VM ownership, lifecycle and bounded guest transport must be
+verified separately before enabling them. A Windows Rust test pass does
+not prove a live Hyper-V boot. The guest-agent is a Linux guest binary.
 
 The guest image contains a **single static `vmagent` binary as PID 1**
 (kernel cmdline `init=/vmagent`; no init script, no shell, no python in the
