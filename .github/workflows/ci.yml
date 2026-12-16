@@ -2,8 +2,11 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci/windows-native']
   pull_request:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -48,6 +51,65 @@ jobs:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
+
+  test-windows-micro-rpc:
+    name: windows-2025 micro-rpc diagnostic — PARTIAL scope ONLY (not full workspace)
+    # PARTIAL by explicit decision; this is NOT full vmicro Windows coverage.
+    # At this HEAD the workspace cannot compile on MSVC: guest-agent is the
+    # Linux guest-side agent (unix-only by design) and the vmicro control
+    # path dials Unix sockets ungated (src/main.rs:15 import, call sites in
+    # main.rs/transfer.rs/hyperv.rs, unix-only instance_cli/spawn fixtures).
+    # micro-rpc — where the correctly gated Windows named-pipe transport
+    # (dial::named_pipe) lives — compiles fully on MSVC, so this diagnostic
+    # compiles, executes (serial) and documents micro-rpc only. PLANNED
+    # scopes are listed in the step summary before execution; their actual
+    # status appears only in the following steps' logs — failures are never
+    # retried, skipped or hidden. Hosted Windows has no nested
+    # virtualization: no Hyper-V live scope runs here and none is simulated.
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile micro-rpc test targets (timed compile gate)
+        timeout-minutes: 30
+        run: cargo test --locked -p micro-rpc --all-targets --no-run --timings
+      - name: Record test inventory receipts (stderr kept in the log)
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $all = cargo test --locked -p micro-rpc --all-targets -- --list
+          if ($LASTEXITCODE -ne 0) { throw "inventory: cargo test --list exited $LASTEXITCODE" }
+          $all | Out-File -Encoding utf8NoBOM test-list.txt
+          $ignoredOnly = cargo test --locked -p micro-rpc --all-targets -- --list --ignored
+          if ($LASTEXITCODE -ne 0) { throw "inventory: cargo test --list --ignored exited $LASTEXITCODE" }
+          $ignoredOnly | Out-File -Encoding utf8NoBOM test-list-ignored.txt
+          $total = ($all | Select-String ': test\s*$').Count
+          $ignored = ($ignoredOnly | Select-String ': test\s*$').Count
+          Add-Content $env:GITHUB_STEP_SUMMARY "## Windows micro-rpc receipts (vmicro) — PARTIAL`n`n- runner: $env:RUNNER_OS / $env:ImageOS`n- PLANNED scopes (execution status appears in the later steps' logs; failures stay visible, nothing is retried or hidden):`n  - compile gate: cargo test --locked -p micro-rpc --all-targets --no-run --timings`n  - execute: cargo test --locked -p micro-rpc --all-targets (RUST_TEST_THREADS=1)`n  - doc: cargo test --locked --doc -p micro-rpc`n- tests total (includes ignored): $total`n- ignored (remain ignored): $ignored`n- PARTIAL scope: guest-agent and the vmicro bin/suites stay out of this job (unix-only at this HEAD; second package closes the blockers); no Hyper-V live scope (hosted Windows has no nested virtualization; none simulated)"
+      - name: Execute micro-rpc suite (serial, bounded)
+        timeout-minutes: 20
+        env:
+          RUST_TEST_THREADS: '1'
+        run: cargo test --locked -p micro-rpc --all-targets
+      - name: Execute doc tests (bounded)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: cargo test --locked --doc -p micro-rpc
+      - name: Upload receipts (timings, test lists)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-micro-rpc-receipts
+          path: |
+            target/cargo-timings/
+            test-list.txt
+            test-list-ignored.txt
+          if-no-files-found: warn
+          retention-days: 14
 
   lints:
     name: spelling and prose
