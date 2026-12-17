@@ -1,6 +1,6 @@
 //! Linux Firecracker provider and its host-side vsock UDS adapter.
 
-#![allow(dead_code)] // Linux-only provider code is not referenced by macOS builds.
+#![cfg_attr(all(test, not(target_os = "linux")), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
 
@@ -9,6 +9,7 @@ pub struct SpawnSpec {
     pub name: String,
     pub kernel: PathBuf,
     pub rootfs: PathBuf,
+    #[allow(dead_code)] // Retain the existing spec field; this provider does not read it yet.
     pub overlay: Option<PathBuf>,
     pub cpu: u32,
     pub memory_mb: u32,
@@ -221,21 +222,6 @@ pub fn spawn(
             .map_err(|e| format!("firecracker-api-read-failed: {e}"))?;
     }
     Ok((pid, vsock))
-}
-
-#[cfg(not(target_os = "linux"))]
-#[allow(clippy::too_many_arguments)]
-pub fn spawn(
-    _: &SpawnSpec,
-    _: &Path,
-    _: &Path,
-    _: &Path,
-    _: &Path,
-    _: &Path,
-    _: u32,
-    _: u32,
-) -> Result<(u32, PathBuf), String> {
-    Err("firecracker provider is linux-only".into())
 }
 
 // firecracker vsock protocol (published): each packet has an 8-byte LE

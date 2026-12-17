@@ -1,6 +1,11 @@
-//! Windows Hyper-V provider planning and lifecycle.
+//! Windows Hyper-V model and retained, inactive provider implementation.
+//!
+//! The model has unit tests. Native effects remain excluded until the
+//! Windows ownership and rollback contract has been implemented and tested.
 
-use std::path::{Path, PathBuf};
+#[cfg(any())]
+use std::path::Path;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
@@ -111,7 +116,7 @@ pub fn stop_argv(name: &str) -> Vec<Vec<String>> {
     ]]
 }
 
-#[cfg(windows)]
+#[cfg(any())]
 mod runtime {
     use super::*;
     use std::{
@@ -180,7 +185,7 @@ mod runtime {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any())]
 pub fn bridge_main(name: &str, service: &[u8; 16]) -> Result<(), String> {
     use std::io::{Read, Write};
     use std::os::raw::{c_char, c_int};
@@ -296,13 +301,8 @@ pub fn bridge_main(name: &str, service: &[u8; 16]) -> Result<(), String> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any())]
 pub use runtime::{spawn as spawn_hyper_v, stop as stop_hyper_v};
-
-#[cfg(not(windows))]
-pub fn spawn_hyper_v(_spec: &SpawnSpec, _state: &Path, _powershell: &Path) -> Result<(), String> {
-    Err("hyper-v provider is windows-only".into())
-}
 
 #[cfg(test)]
 mod tests {

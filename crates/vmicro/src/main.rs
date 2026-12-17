@@ -12,25 +12,38 @@
 //! The adopted contract is documented in `docs/contract.md`.
 
 use clap::{Parser, Subcommand};
+#[cfg(unix)]
 use micro_rpc::{ExecLimits, SerialRpcClient, UnixSocketDialer};
+#[cfg(any(unix, test))]
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(unix)]
 use std::time::Duration;
 
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-
-#[cfg(unix)]
+// Host providers are compiled only on their native target. Tests may
+// also compile Firecracker's Unix fixture and Hyper-V's pure model.
+#[cfg(any(target_os = "linux", all(unix, test)))]
 mod firecracker;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
+#[allow(dead_code)]
 mod hyperv;
+#[cfg(any(unix, test))]
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod transfer;
+#[cfg(target_os = "macos")]
+mod vz_launch;
+#[cfg(target_os = "macos")]
+use vz_launch::spawn;
 
+#[cfg(unix)]
 #[derive(Debug, Default, Deserialize)]
 struct Config {
+    // Keep parsing this key on every host without making its executable
+    // selection callable on hosts other than macOS.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     platform_runtime: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     #[cfg(target_os = "linux")]
@@ -41,19 +54,20 @@ struct Config {
     fc_uid: Option<u32>,
     #[cfg(target_os = "linux")]
     fc_gid: Option<u32>,
-    #[cfg(windows)]
-    hyperv_powershell: Option<PathBuf>,
     #[serde(flatten)]
     unknown: std::collections::BTreeMap<String, toml::Value>,
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 struct ResolvedPaths {
+    #[cfg(target_os = "macos")]
     config_path: PathBuf,
     config: Config,
     state_dir: PathBuf,
 }
 
+#[cfg(unix)]
 fn resolve_paths() -> Result<ResolvedPaths, String> {
     let config_path = if let Some(path) = std::env::var_os("VMICRO_CONFIG") {
         PathBuf::from(path)
@@ -108,12 +122,14 @@ fn resolve_paths() -> Result<ResolvedPaths, String> {
         ),
     );
     Ok(ResolvedPaths {
+        #[cfg(target_os = "macos")]
         config_path,
         config,
         state_dir,
     })
 }
 
+#[cfg(unix)]
 fn append_log(state_dir: &std::path::Path, line: &str) {
     use std::fs::OpenOptions;
     if std::fs::create_dir_all(state_dir).is_err() {
@@ -189,25 +205,24 @@ fn version_line() -> String {
 
 fn main() -> ExitCode {
     #[cfg(windows)]
-    if let Some(args) = std::env::args_os()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .strip_prefix(&["__hyperv-bridge".into()])
     {
-        if args.len() == 2 {
-            let name = args[0].to_string_lossy();
-            let text = args[1].to_string_lossy();
-            let bytes = match parse_guid(&text) {
-                Some(v) => v,
-                None => return ExitCode::from(2),
-            };
-            if let Err(error) = hyperv::bridge_main(&name, &bytes) {
-                eprintln!("vmicro bridge: {error}");
-                return ExitCode::from(1);
-            }
+        let mut args = std::env::args_os().skip(1);
+        let first = args.next();
+        if first.as_deref().is_some_and(|arg| arg == "__hyperv-bridge") {
+            // Fail before config/state I/O and before the old helper could
+            // enter Windows provider code, regardless of trailing flags.
+            return ExitCode::from(windows_unsupported());
+        }
+        if first
+            .as_deref()
+            .is_some_and(|arg| arg == "--version" || arg == "-V")
+            && args.next().is_none()
+        {
+            println!("{}", version_line());
             return ExitCode::SUCCESS;
         }
     }
+    #[cfg(unix)]
     if std::env::args_os()
         .skip(1)
         .any(|arg| arg == "--version" || arg == "-V")
@@ -219,6 +234,18 @@ fn main() -> ExitCode {
     ExitCode::from(run(cli.command))
 }
 
+#[cfg(windows)]
+fn windows_unsupported() -> u8 {
+    eprintln!("vmicro: native Windows operations are unsupported");
+    2
+}
+
+#[cfg(windows)]
+fn run(_command: Command) -> u8 {
+    windows_unsupported()
+}
+
+#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 struct Instance {
     pid: u32,
@@ -235,13 +262,15 @@ struct Instance {
     forwards: Vec<ForwardSpec>,
 }
 
+#[cfg(any(unix, test))]
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 struct ForwardSpec {
     port: u16,
     guest_socket: String,
 }
 
-#[cfg(windows)]
+// Retained for a reviewed Windows backend; no callable bridge route yet.
+#[cfg(any())]
 fn parse_guid(value: &str) -> Option<[u8; 16]> {
     let compact = value.replace('-', "");
     if compact.len() != 32 {
@@ -254,10 +283,12 @@ fn parse_guid(value: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+#[cfg(unix)]
 fn instance_dir(name: &str, state_dir: &std::path::Path) -> Result<PathBuf, String> {
     validate_name(name)?;
     Ok(state_dir.join(name))
 }
+#[cfg(any(unix, test))]
 fn validate_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.len() > 128
@@ -271,6 +302,7 @@ fn validate_name(name: &str) -> Result<(), String> {
     }
     Ok(())
 }
+#[cfg(unix)]
 fn read_instance(name: &str, paths: &ResolvedPaths) -> Result<(PathBuf, Instance), String> {
     let dir = instance_dir(name, &paths.state_dir)?;
     let path = dir.join("instance.json");
@@ -282,6 +314,7 @@ fn read_instance(name: &str, paths: &ResolvedPaths) -> Result<(PathBuf, Instance
     }
     Ok((dir, instance))
 }
+#[cfg(unix)]
 fn run(command: Command) -> u8 {
     let paths = match resolve_paths() {
         Ok(paths) => paths,
@@ -304,6 +337,7 @@ fn run(command: Command) -> u8 {
     }
 }
 
+#[cfg(any(unix, test))]
 #[derive(Debug, Deserialize, Serialize)]
 struct SpawnInput {
     name: String,
@@ -322,19 +356,7 @@ struct SpawnInput {
     forwards: Vec<ForwardSpec>,
 }
 
-#[derive(Debug, Serialize)]
-struct HelperSpawnSpec<'a> {
-    kernel: &'a std::path::Path,
-    initrd: &'a Option<PathBuf>,
-    rootfs: &'a std::path::Path,
-    cpu: u32,
-    memory_mb: u32,
-    name: &'a str,
-    overlay: &'a Option<PathBuf>,
-    vsock_socket: &'a str,
-    vsock_port_id: u16,
-}
-
+#[cfg(any(unix, test))]
 fn resolve_spawn_spec(mut spec: SpawnInput) -> Result<(PathBuf, PathBuf, SpawnInput), String> {
     validate_name(&spec.name)?;
     if let Some(owner) = &spec.owner_run_id {
@@ -374,6 +396,7 @@ fn resolve_spawn_spec(mut spec: SpawnInput) -> Result<(PathBuf, PathBuf, SpawnIn
     Ok((kernel, rootfs, spec))
 }
 
+#[cfg(any(unix, test))]
 fn validate_forwards(forwards: &[ForwardSpec]) -> Result<(), String> {
     if forwards.len() > 8 {
         return Err("forwards exceeds limit 8".into());
@@ -399,6 +422,7 @@ fn validate_forwards(forwards: &[ForwardSpec]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(unix, test))]
 fn forwarded_cmdline(forwards: &[ForwardSpec]) -> Result<String, String> {
     const MAX: usize = 2048;
     let mut line = String::from(
@@ -415,69 +439,22 @@ fn forwarded_cmdline(forwards: &[ForwardSpec]) -> Result<String, String> {
     Ok(line)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn spawn(paths: &ResolvedPaths) -> u8 {
-    #[cfg(target_os = "linux")]
     if std::env::var_os("VMICRO_FC_BIN").is_some() || paths.config.fc_bin.is_some() {
         return spawn_firecracker(paths);
     }
-    if !cfg!(target_os = "macos") {
-        eprintln!("no platform runtime for this host yet");
-        return 2;
-    }
-    let mut input = Vec::new();
-    if let Err(e) = std::io::stdin().read_to_end(&mut input) {
-        eprintln!("spawn: stdin: {e}");
-        return 2;
-    }
-    let spec: SpawnInput = match serde_json::from_slice(&input) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("spawn: invalid spec: {e}");
-            return 2;
-        }
-    };
-    let (kernel, rootfs, spec) = match resolve_spawn_spec(spec) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("spawn: {e}");
-            return 2;
-        }
-    };
-    let helper_spec = HelperSpawnSpec {
-        kernel: &kernel,
-        initrd: &spec.initrd,
-        rootfs: &rootfs,
-        cpu: spec.cpu,
-        memory_mb: spec.memory_mb,
-        name: &spec.name,
-        overlay: &spec.overlay,
-        vsock_socket: &spec.vsock_socket,
-        vsock_port_id: spec.vsock_port_id.unwrap_or(1024),
-    };
-    let bytes = match serde_json::to_vec(&helper_spec) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("spawn: encode spec: {e}");
-            return 2;
-        }
-    };
-    let (helper, runtime_source) = match runtime_path(paths) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("spawn: {e}");
-            return 2;
-        }
-    };
-    append_log(
-        &paths.state_dir,
-        &format!(
-            "vmicro: runtime={} (source={runtime_source})",
-            helper.display()
-        ),
-    );
-    let error = exec_with_stdin(&helper, &bytes, &paths.state_dir);
-    eprintln!("spawn: failed to exec runtime: {error}");
+    unsupported_runtime()
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn spawn(_paths: &ResolvedPaths) -> u8 {
+    unsupported_runtime()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn unsupported_runtime() -> u8 {
+    eprintln!("no platform runtime for this host yet");
     2
 }
 
@@ -568,7 +545,9 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
     }
 }
 
-#[cfg(windows)]
+// Keep unpublished Hyper-V launch source offline until an owner-bound
+// Windows backend can publish durable evidence and roll back failures.
+#[cfg(any())]
 fn spawn(paths: &ResolvedPaths) -> u8 {
     let mut input = Vec::new();
     if let Err(e) = std::io::stdin().read_to_end(&mut input) {
@@ -656,72 +635,6 @@ fn spawn(paths: &ResolvedPaths) -> u8 {
     }
 }
 
-#[cfg(unix)]
-fn exec_with_stdin(
-    helper: &std::path::Path,
-    bytes: &[u8],
-    state_dir: &std::path::Path,
-) -> std::io::Error {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } == -1 {
-        return std::io::Error::last_os_error();
-    }
-    let reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
-    let writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
-    let child = unsafe { libc::fork() };
-    if child == -1 {
-        return std::io::Error::last_os_error();
-    }
-    if child == 0 {
-        drop(reader);
-        let mut writer = writer;
-        let _ = writer.write_all(bytes);
-        unsafe { libc::_exit(0) }
-    }
-    drop(writer);
-    let stdin_fd = reader.as_raw_fd();
-    if unsafe { libc::dup2(stdin_fd, libc::STDIN_FILENO) } == -1 {
-        return std::io::Error::last_os_error();
-    }
-    std::mem::forget(reader);
-    let mut command = std::process::Command::new(helper);
-    command.arg("spawn");
-    command.env("VMICRO_STATE_DIR", state_dir);
-    command.exec()
-}
-
-fn runtime_path(paths: &ResolvedPaths) -> Result<(PathBuf, &'static str), String> {
-    if let Some(path) = std::env::var_os("VMICRO_VZ_HELPER") {
-        let path = PathBuf::from(path);
-        if !path.is_file() || !is_executable(&path) {
-            return Err(format!(
-                "VMICRO_VZ_HELPER is not an executable file: {}",
-                path.display()
-            ));
-        }
-        return Ok((path, "env"));
-    }
-    if let Some(path) = &paths.config.platform_runtime {
-        if !path.is_file() || !is_executable(path) {
-            return Err(format!(
-                "platform_runtime is not an executable file: {}",
-                path.display()
-            ));
-        }
-        return Ok((path.clone(), "config"));
-    }
-    Err(format!(
-        "no platform runtime: set VMICRO_VZ_HELPER or platform_runtime in {}",
-        paths.config_path.display()
-    ))
-}
-
-#[cfg(unix)]
-fn is_executable(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-}
 #[cfg(target_os = "linux")]
 fn transfer_client(
     name: &str,
@@ -746,7 +659,7 @@ fn transfer_client(
     let dialer = UnixSocketDialer::new(instance.socket_path).map_err(|e| e.to_string())?;
     Ok(SerialRpcClient::new(dialer))
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn transfer_client(
     name: &str,
     paths: &ResolvedPaths,
@@ -811,6 +724,7 @@ impl micro_rpc::ByteStreamDialer for HostDialer {
         }
     }
 }
+#[cfg(unix)]
 fn copy(name: &str, src: &std::path::Path, dst: &std::path::Path, paths: &ResolvedPaths) -> u8 {
     if dst != std::path::Path::new("/workspace") {
         eprintln!("COPY_IN destination must be /workspace");
@@ -874,6 +788,7 @@ fn tar_octal(field: &mut [u8], value: u64) {
     let s = format!("{:0width$o}\0", value, width = field.len() - 1);
     field.copy_from_slice(&s.as_bytes()[s.len() - field.len()..]);
 }
+#[cfg(unix)]
 fn export(name: &str, out: &std::path::Path, paths: &ResolvedPaths) -> u8 {
     #[cfg(target_os = "linux")]
     let result = transfer_client(name, paths).and_then(|client| {
@@ -892,6 +807,7 @@ fn export(name: &str, out: &std::path::Path, paths: &ResolvedPaths) -> u8 {
         }
     }
 }
+#[cfg(unix)]
 fn status(name: &str, paths: &ResolvedPaths) -> u8 {
     let (pid, image, state) = match read_instance(name, paths) {
         Ok((_, i)) => {
@@ -922,6 +838,7 @@ fn status(name: &str, paths: &ResolvedPaths) -> u8 {
     );
     if state == "unknown" { 129 } else { 0 }
 }
+#[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
     unsafe {
         libc::kill(pid as i32, 0) == 0
@@ -948,6 +865,7 @@ fn client_for_instance(name: &str, i: &Instance) -> Option<SerialRpcClient<HostD
 /// Stop an instance, treating successful SIGKILL delivery as termination.
 /// A process owned by an external parent may remain as a zombie until that
 /// parent reaps it; vmicro cannot observe or act on that residual state.
+#[cfg(unix)]
 fn stop(name: &str, paths: &ResolvedPaths) -> u8 {
     let (dir, instance) = match read_instance(name, paths) {
         Ok(v) => v,
@@ -1040,7 +958,7 @@ fn exec(name: &str, timeout_ms: u64, argv: Vec<std::ffi::OsString>, paths: &Reso
     };
     exec_with_client(client, timeout_ms, argv)
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn exec(name: &str, timeout_ms: u64, argv: Vec<std::ffi::OsString>, paths: &ResolvedPaths) -> u8 {
     let (_, instance) = match read_instance(name, paths) {
         Ok(v) => v,
