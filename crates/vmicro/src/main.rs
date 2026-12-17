@@ -19,9 +19,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-
 // Host providers are compiled only on their native target. Tests may
 // also compile Firecracker's Unix fixture and Hyper-V's pure model.
 #[cfg(any(target_os = "linux", all(unix, test)))]
@@ -31,9 +28,16 @@ mod firecracker;
 mod hyperv;
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod transfer;
+#[cfg(target_os = "macos")]
+mod vz_launch;
+#[cfg(target_os = "macos")]
+use vz_launch::spawn;
 
 #[derive(Debug, Default, Deserialize)]
 struct Config {
+    // Keep parsing this key on every host without making its executable
+    // selection callable on hosts other than macOS.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     platform_runtime: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     #[cfg(target_os = "linux")]
@@ -52,6 +56,7 @@ struct Config {
 
 #[derive(Debug)]
 struct ResolvedPaths {
+    #[cfg(target_os = "macos")]
     config_path: PathBuf,
     config: Config,
     state_dir: PathBuf,
@@ -111,6 +116,7 @@ fn resolve_paths() -> Result<ResolvedPaths, String> {
         ),
     );
     Ok(ResolvedPaths {
+        #[cfg(target_os = "macos")]
         config_path,
         config,
         state_dir,
@@ -325,19 +331,6 @@ struct SpawnInput {
     forwards: Vec<ForwardSpec>,
 }
 
-#[derive(Debug, Serialize)]
-struct HelperSpawnSpec<'a> {
-    kernel: &'a std::path::Path,
-    initrd: &'a Option<PathBuf>,
-    rootfs: &'a std::path::Path,
-    cpu: u32,
-    memory_mb: u32,
-    name: &'a str,
-    overlay: &'a Option<PathBuf>,
-    vsock_socket: &'a str,
-    vsock_port_id: u16,
-}
-
 fn resolve_spawn_spec(mut spec: SpawnInput) -> Result<(PathBuf, PathBuf, SpawnInput), String> {
     validate_name(&spec.name)?;
     if let Some(owner) = &spec.owner_run_id {
@@ -418,69 +411,22 @@ fn forwarded_cmdline(forwards: &[ForwardSpec]) -> Result<String, String> {
     Ok(line)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn spawn(paths: &ResolvedPaths) -> u8 {
-    #[cfg(target_os = "linux")]
     if std::env::var_os("VMICRO_FC_BIN").is_some() || paths.config.fc_bin.is_some() {
         return spawn_firecracker(paths);
     }
-    if !cfg!(target_os = "macos") {
-        eprintln!("no platform runtime for this host yet");
-        return 2;
-    }
-    let mut input = Vec::new();
-    if let Err(e) = std::io::stdin().read_to_end(&mut input) {
-        eprintln!("spawn: stdin: {e}");
-        return 2;
-    }
-    let spec: SpawnInput = match serde_json::from_slice(&input) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("spawn: invalid spec: {e}");
-            return 2;
-        }
-    };
-    let (kernel, rootfs, spec) = match resolve_spawn_spec(spec) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("spawn: {e}");
-            return 2;
-        }
-    };
-    let helper_spec = HelperSpawnSpec {
-        kernel: &kernel,
-        initrd: &spec.initrd,
-        rootfs: &rootfs,
-        cpu: spec.cpu,
-        memory_mb: spec.memory_mb,
-        name: &spec.name,
-        overlay: &spec.overlay,
-        vsock_socket: &spec.vsock_socket,
-        vsock_port_id: spec.vsock_port_id.unwrap_or(1024),
-    };
-    let bytes = match serde_json::to_vec(&helper_spec) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("spawn: encode spec: {e}");
-            return 2;
-        }
-    };
-    let (helper, runtime_source) = match runtime_path(paths) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("spawn: {e}");
-            return 2;
-        }
-    };
-    append_log(
-        &paths.state_dir,
-        &format!(
-            "vmicro: runtime={} (source={runtime_source})",
-            helper.display()
-        ),
-    );
-    let error = exec_with_stdin(&helper, &bytes, &paths.state_dir);
-    eprintln!("spawn: failed to exec runtime: {error}");
+    unsupported_runtime()
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn spawn(_paths: &ResolvedPaths) -> u8 {
+    unsupported_runtime()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn unsupported_runtime() -> u8 {
+    eprintln!("no platform runtime for this host yet");
     2
 }
 
@@ -659,72 +605,6 @@ fn spawn(paths: &ResolvedPaths) -> u8 {
     }
 }
 
-#[cfg(unix)]
-fn exec_with_stdin(
-    helper: &std::path::Path,
-    bytes: &[u8],
-    state_dir: &std::path::Path,
-) -> std::io::Error {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } == -1 {
-        return std::io::Error::last_os_error();
-    }
-    let reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
-    let writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
-    let child = unsafe { libc::fork() };
-    if child == -1 {
-        return std::io::Error::last_os_error();
-    }
-    if child == 0 {
-        drop(reader);
-        let mut writer = writer;
-        let _ = writer.write_all(bytes);
-        unsafe { libc::_exit(0) }
-    }
-    drop(writer);
-    let stdin_fd = reader.as_raw_fd();
-    if unsafe { libc::dup2(stdin_fd, libc::STDIN_FILENO) } == -1 {
-        return std::io::Error::last_os_error();
-    }
-    std::mem::forget(reader);
-    let mut command = std::process::Command::new(helper);
-    command.arg("spawn");
-    command.env("VMICRO_STATE_DIR", state_dir);
-    command.exec()
-}
-
-fn runtime_path(paths: &ResolvedPaths) -> Result<(PathBuf, &'static str), String> {
-    if let Some(path) = std::env::var_os("VMICRO_VZ_HELPER") {
-        let path = PathBuf::from(path);
-        if !path.is_file() || !is_executable(&path) {
-            return Err(format!(
-                "VMICRO_VZ_HELPER is not an executable file: {}",
-                path.display()
-            ));
-        }
-        return Ok((path, "env"));
-    }
-    if let Some(path) = &paths.config.platform_runtime {
-        if !path.is_file() || !is_executable(path) {
-            return Err(format!(
-                "platform_runtime is not an executable file: {}",
-                path.display()
-            ));
-        }
-        return Ok((path.clone(), "config"));
-    }
-    Err(format!(
-        "no platform runtime: set VMICRO_VZ_HELPER or platform_runtime in {}",
-        paths.config_path.display()
-    ))
-}
-
-#[cfg(unix)]
-fn is_executable(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-}
 #[cfg(target_os = "linux")]
 fn transfer_client(
     name: &str,
