@@ -22,8 +22,11 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-#[cfg(unix)]
+// Host providers are compiled only on their native target. Tests may
+// also compile Firecracker's Unix fixture and Hyper-V's pure model.
+#[cfg(any(target_os = "linux", all(unix, test)))]
 mod firecracker;
+#[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod hyperv;
 #[cfg_attr(target_os = "linux", allow(dead_code))]

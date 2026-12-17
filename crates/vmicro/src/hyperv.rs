@@ -1,6 +1,8 @@
 //! Windows Hyper-V provider planning and lifecycle.
 
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
@@ -298,11 +300,6 @@ pub fn bridge_main(name: &str, service: &[u8; 16]) -> Result<(), String> {
 
 #[cfg(windows)]
 pub use runtime::{spawn as spawn_hyper_v, stop as stop_hyper_v};
-
-#[cfg(not(windows))]
-pub fn spawn_hyper_v(_spec: &SpawnSpec, _state: &Path, _powershell: &Path) -> Result<(), String> {
-    Err("hyper-v provider is windows-only".into())
-}
 
 #[cfg(test)]
 mod tests {
