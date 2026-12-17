@@ -53,8 +53,12 @@ jobs:
     name: micro-rpc unit tests (Windows MSVC host)
     runs-on: windows-2025
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: 1.100.1
@@ -63,6 +67,25 @@ jobs:
       # Explicit library scope: the Unix relay integrations, Unix guest agent,
       # vmicro Windows runner and live Hyper-V are not covered by this job.
       - run: cargo test --locked --target x86_64-pc-windows-msvc -p micro-rpc --lib
+
+  windows-vmicro-diagnostics:
+    name: vmicro diagnostic CLI (Windows MSVC host)
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
+          targets: x86_64-pc-windows-msvc
+      # Host diagnostics only. The Unix guest agent and real Hyper-V are
+      # separate; this fixture asserts that Windows operations refuse.
+      - run: cargo test --locked --target x86_64-pc-windows-msvc -p vmicro --bin vmicro
+      - run: cargo test --locked --target x86_64-pc-windows-msvc -p vmicro --test windows_unsupported
 
   lints:
     name: spelling and prose
